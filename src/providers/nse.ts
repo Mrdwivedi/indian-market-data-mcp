@@ -157,11 +157,13 @@ type ChartOHLCResponse = {
 async function getNiftyChartSymbol(): Promise<ChartSymbolInfo> {
   const payload = await fetchJson<ChartSymbolSearchResponse>(
     CHARTING_BASE_URL,
-    "/v1/exchanges/symbolsDynamic?symbol=NIFTY%2050&segment=IDX",
+    "/v1/exchanges/symbolsDynamic",
     {
       Origin: CHARTING_BASE_URL,
-      Referer: CHARTING_BASE_URL + "/"
-    }
+      Referer: CHARTING_BASE_URL + "/",
+      "X-Requested-With": "XMLHttpRequest"
+    },
+    { symbol: "NIFTY 50", segment: "IDX" }
   );
 
   const records = Array.isArray(payload.data) ? payload.data : [];
@@ -217,21 +219,20 @@ export class NseMarketDataProvider implements MarketDataProvider {
 
     const symbolInfo = await getNiftyChartSymbol();
 
-    // Query only today's IST session up to the current moment.
-    // NSE's charting endpoint expects JSON POST fields.
+    // NSE charting can return an empty response for a partial same-day range.
+    // Ask for a slightly wider window and then keep only today's IST candles.
     const now = new Date();
-    const istDate = new Intl.DateTimeFormat("en-CA", {
+    const todayIst = new Intl.DateTimeFormat("en-CA", {
       timeZone: "Asia/Kolkata",
       year: "numeric",
       month: "2-digit",
       day: "2-digit"
     }).format(now);
 
-    const sessionStartUtc = new Date(
-      `${istDate}T00:00:00+05:30`
+    const todayStart = new Date(`${todayIst}T00:00:00+05:30`);
+    const from = Math.floor(
+      (todayStart.getTime() - 24 * 60 * 60 * 1000) / 1000
     );
-
-    const from = Math.floor(sessionStartUtc.getTime() / 1000);
     const to = Math.floor(now.getTime() / 1000);
     const timeInterval = interval === "1m" ? 1 : 5;
 
@@ -258,16 +259,23 @@ export class NseMarketDataProvider implements MarketDataProvider {
 
     const records = Array.isArray(response.data) ? response.data : [];
 
+    const dateFormatter = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    });
+
     return records
       .filter(
-        (item) =>
+        (item: ChartOHLCItem) =>
           numberValue(item.open) !== null &&
           numberValue(item.high) !== null &&
           numberValue(item.low) !== null &&
           numberValue(item.close) !== null &&
           numberValue(item.time) !== null
       )
-      .map((item) => {
+      .map((item: ChartOHLCItem) => {
         const rawTime = Number(item.time);
         const timestamp =
           rawTime < 10_000_000_000 ? rawTime * 1000 : rawTime;
@@ -281,12 +289,14 @@ export class NseMarketDataProvider implements MarketDataProvider {
           volume: numberValue(item.volume) ?? undefined
         };
       })
+      .filter(
+        (candle) =>
+          dateFormatter.format(new Date(candle.timestamp)) === todayIst
+      )
       .sort(
         (a, b) =>
           new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
       );
-  }
-
   async getMarketStatus() {
     const payload = await fetchNseJson<{
       marketState?: Array<Record<string, unknown>>;
