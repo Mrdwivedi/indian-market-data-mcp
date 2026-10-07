@@ -1,6 +1,6 @@
 import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
-import { MockMarketDataProvider } from "../../../src/providers/mock.js";
+import { MockMarketDataProvider } from "../../../src/providers/mock";
 
 const provider = new MockMarketDataProvider();
 
