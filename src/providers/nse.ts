@@ -98,6 +98,13 @@ async function fetchJson<T>(
 }
 
 
+async function fetchNseJson<T>(path: string): Promise<T> {
+  return fetchJson<T>(NSE_BASE_URL, path, {
+    Referer: NSE_BASE_URL + "/",
+    "X-Requested-With": "XMLHttpRequest"
+  });
+}
+
 type AllIndicesResponse = {
   data?: Array<Record<string, unknown>>;
 };
@@ -159,7 +166,8 @@ async function getNiftyChartSymbol(): Promise<ChartSymbolInfo> {
 
   const records = Array.isArray(payload.data) ? payload.data : [];
   const exact = records.find(
-    (item) => item.symbol?.trim().toUpperCase() === "NIFTY 50"
+    (item: ChartSymbolInfo) =>
+      item.symbol?.trim().toUpperCase() === "NIFTY 50"
   );
 
   const result = exact ?? records[0];
@@ -286,7 +294,7 @@ export class NseMarketDataProvider implements MarketDataProvider {
 
     const states = Array.isArray(payload.marketState) ? payload.marketState : [];
     const capitalMarket =
-      states.find((item) =>
+      states.find((item: Record<string, unknown>) =>
         String(item.market ?? "").toLowerCase().includes("capital")
       ) ?? states[0];
 
