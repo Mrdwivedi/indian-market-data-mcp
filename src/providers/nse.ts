@@ -136,48 +136,80 @@ export class NseMarketDataProvider implements MarketDataProvider {
       throw new Error("This provider currently supports NIFTY 50 only");
     }
 
-    const payload = await fetchNseJson<{
+    const legacyPayload = await fetchNseJson<{
       grapthData?: unknown[];
       graphData?: unknown[];
-    }>("/api/chart-databyindex?index=NIFTY%2050&indices=true");
+      data?: unknown[];
+    }>(
+      "/api/chart-databyindex?index=NIFTY%2050&indices=true"
+    );
 
-    const raw = Array.isArray(payload.grapthData)
-      ? payload.grapthData
-      : Array.isArray(payload.graphData)
-        ? payload.graphData
-        : [];
+    let raw =
+      (Array.isArray(legacyPayload.grapthData) && legacyPayload.grapthData) ||
+      (Array.isArray(legacyPayload.graphData) && legacyPayload.graphData) ||
+      (Array.isArray(legacyPayload.data) && legacyPayload.data) ||
+      [];
+
+    // NSE has also exposed chart data through the newer NextApi route.
+    // Fall back to it when the older chart-databyindex route returns no points.
+    if (!raw.length) {
+      const nextPayload = await fetchNseJson<{
+        grapthData?: unknown[];
+        graphData?: unknown[];
+        data?: unknown[];
+      }>(
+        "/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolChartData&symbol=NIFTY%2050&days=1D"
+      );
+
+      raw =
+        (Array.isArray(nextPayload.grapthData) && nextPayload.grapthData) ||
+        (Array.isArray(nextPayload.graphData) && nextPayload.graphData) ||
+        (Array.isArray(nextPayload.data) && nextPayload.data) ||
+        [];
+    }
 
     const points = raw
       .map((item) => {
         if (!Array.isArray(item) || item.length < 2) return null;
+
         const timestamp = numberValue(item[0]);
         const price = numberValue(item[1]);
+
         if (timestamp === null || price === null) return null;
-        return { timestamp, price };
+
+        // NSE chart timestamps are normally milliseconds. Be defensive
+        // in case an upstream response ever sends seconds.
+        const normalizedTimestamp =
+          timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp;
+
+        return {
+          timestamp: normalizedTimestamp,
+          price
+        };
       })
-      .filter((item): item is { timestamp: number; price: number } => item !== null)
+      .filter(
+        (item): item is { timestamp: number; price: number } =>
+          item !== null
+      )
       .sort((a, b) => a.timestamp - b.timestamp);
 
     if (!points.length) return [];
 
-    // Keep only the latest trading day represented by the chart response.
-    const latestDate = new Intl.DateTimeFormat("en-CA", {
+    const dateFormatter = new Intl.DateTimeFormat("en-CA", {
       timeZone: "Asia/Kolkata",
       year: "numeric",
       month: "2-digit",
       day: "2-digit"
-    }).format(new Date(points[points.length - 1].timestamp));
-
-    const sessionPoints = points.filter((point) => {
-      const date = new Intl.DateTimeFormat("en-CA", {
-        timeZone: "Asia/Kolkata",
-        year: "numeric",
-        month: "2-digit",
-        day: "2-digit"
-      }).format(new Date(point.timestamp));
-
-      return date === latestDate;
     });
+
+    // Keep the latest trading day represented by the chart response.
+    const latestDate = dateFormatter.format(
+      new Date(points[points.length - 1].timestamp)
+    );
+
+    const sessionPoints = points.filter(
+      (point) => dateFormatter.format(new Date(point.timestamp)) === latestDate
+    );
 
     const bucketMs = interval === "1m" ? 60_000 : 300_000;
     const buckets = new Map<number, Candle>();
