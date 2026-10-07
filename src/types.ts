@@ -20,5 +20,9 @@ export interface Candle {
 export interface MarketDataProvider {
   getQuote(symbol: string): Promise<Quote>;
   getIntraday(symbol: string, interval: IntradayInterval): Promise<Candle[]>;
-  getMarketStatus(): Promise<{ market: string; status: "open" | "closed" | "unknown"; timestamp: string }>;
+  getMarketStatus(): Promise<{
+    market: string;
+    status: "open" | "closed" | "unknown";
+    timestamp: string;
+  }>;
 }
