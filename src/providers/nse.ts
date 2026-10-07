@@ -297,6 +297,8 @@ export class NseMarketDataProvider implements MarketDataProvider {
         (a, b) =>
           new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
       );
+  }
+
   async getMarketStatus() {
     const payload = await fetchNseJson<{
       marketState?: Array<Record<string, unknown>>;
