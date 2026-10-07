@@ -1,15 +1,15 @@
 import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
-import { MockMarketDataProvider } from "../../../src/providers/mock";
+import { NseMarketDataProvider } from "../../../src/providers/nse";
 
-const provider = new MockMarketDataProvider();
+const provider = new NseMarketDataProvider();
 
 const handler = createMcpHandler((server) => {
   server.registerTool(
     "get_market_status",
     {
       title: "NSE Market Status",
-      description: "Get the current NSE market status.",
+      description: "Get the current NSE Capital Market status from NSE.",
       inputSchema: z.object({})
     },
     async () => ({
@@ -26,7 +26,9 @@ const handler = createMcpHandler((server) => {
     "get_nifty_quote",
     {
       title: "NIFTY 50 Quote",
-      description: "Get the latest NIFTY 50 quote from the configured market-data provider.",
+      description:
+        "Get the latest NIFTY 50 price from the NSE website data endpoint. " +
+        "The NSE website feed may be delayed and can be subject to access/rate limits.",
       inputSchema: z.object({})
     },
     async () => ({
@@ -43,23 +45,46 @@ const handler = createMcpHandler((server) => {
     "get_nifty_intraday",
     {
       title: "NIFTY 50 Intraday",
-      description: "Get NIFTY 50 intraday OHLC candles at 1-minute or 5-minute intervals.",
+      description:
+        "Get current-day NIFTY 50 1-minute or 5-minute OHLC candles. " +
+        "Candles are reconstructed from NSE chart price points; volume is not provided.",
       inputSchema: z.object({
         interval: z.enum(["1m", "5m"]).default("5m")
       })
     },
-    async ({ interval }) => ({
-      content: [
-        {
-          type: "text",
-          text: JSON.stringify(
-            await provider.getIntraday("NIFTY 50", interval),
-            null,
-            2
-          )
-        }
-      ]
-    })
+    async ({ interval }) => {
+      try {
+        const candles = await provider.getIntraday("NIFTY 50", interval);
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify(
+                {
+                  symbol: "NIFTY 50",
+                  interval,
+                  candles,
+                  source: "NSE website API",
+                  volumeAvailable: false
+                },
+                null,
+                2
+              )
+            }
+          ]
+        };
+      } catch (error) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: error instanceof Error ? error.message : String(error)
+            }
+          ]
+        };
+      }
+    }
   );
 });
 
