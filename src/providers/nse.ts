@@ -39,9 +39,10 @@ function getCookieHeader(setCookie: string | null): string | undefined {
 async function fetchJson<T>(
   baseUrl: string,
   path: string,
-  extraHeaders: HeadersInit = {}
+  extraHeaders: HeadersInit = {},
+  body?: unknown
 ): Promise<T> {
-  const cacheKey = baseUrl + path;
+  const cacheKey = baseUrl + path + (body ? JSON.stringify(body) : "");
 
   const cached = cache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
@@ -61,22 +62,27 @@ async function fetchJson<T>(
       ...extraHeaders
     };
 
-    const home = await fetch(baseUrl + "/", {
+    await fetch(baseUrl + "/", {
       headers: commonHeaders,
       cache: "no-store",
       signal: controller.signal
     });
 
-    const cookie = getCookieHeader(home.headers.get("set-cookie"));
-
-    const response = await fetch(baseUrl + path, {
+    const requestInit: RequestInit = {
       headers: {
         ...commonHeaders,
-        ...(cookie ? { Cookie: cookie } : {})
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {})
       },
       cache: "no-store",
-      signal: controller.signal
-    });
+      signal: controller.signal,
+      method: body !== undefined ? "POST" : "GET"
+    };
+
+    if (body !== undefined) {
+      requestInit.body = JSON.stringify(body);
+    }
+
+    const response = await fetch(baseUrl + path, requestInit);
 
     if (!response.ok) {
       throw new Error(`${baseUrl} returned HTTP ${response.status} for ${path}`);
@@ -91,12 +97,6 @@ async function fetchJson<T>(
   }
 }
 
-async function fetchNseJson<T>(path: string): Promise<T> {
-  return fetchJson<T>(NSE_BASE_URL, path, {
-    Referer: NSE_BASE_URL + "/",
-    "X-Requested-With": "XMLHttpRequest"
-  });
-}
 
 type AllIndicesResponse = {
   data?: Array<Record<string, unknown>>;
@@ -209,32 +209,46 @@ export class NseMarketDataProvider implements MarketDataProvider {
 
     const symbolInfo = await getNiftyChartSymbol();
 
+    // Query only today's IST session up to the current moment.
+    // NSE's charting endpoint expects JSON POST fields.
     const now = new Date();
-    const from = Math.floor((now.getTime() - 24 * 60 * 60 * 1000) / 1000);
-    const to = Math.floor(now.getTime() / 1000);
+    const istDate = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).format(now);
 
+    const sessionStartUtc = new Date(
+      `${istDate}T00:00:00+05:30`
+    );
+
+    const from = Math.floor(sessionStartUtc.getTime() / 1000);
+    const to = Math.floor(now.getTime() / 1000);
     const timeInterval = interval === "1m" ? 1 : 5;
 
-    const query = new URLSearchParams({
+    const payload = {
       token: String(symbolInfo.scripcode),
-      fromDate: String(from),
-      toDate: String(to),
+      fromDate: from,
+      toDate: to,
       symbol: symbolInfo.symbol,
       symbolType: symbolInfo.type ?? "Index",
       chartType: "I",
-      timeInterval: String(timeInterval)
-    });
+      timeInterval
+    };
 
-    const payload = await fetchJson<ChartOHLCResponse>(
+    const response = await fetchJson<ChartOHLCResponse>(
       CHARTING_BASE_URL,
-      "/v1/charts/symbolHistoricalData?" + query.toString(),
+      "/v1/charts/symbolHistoricalData",
       {
         Origin: CHARTING_BASE_URL,
-        Referer: CHARTING_BASE_URL + "/"
-      }
+        Referer: CHARTING_BASE_URL + "/",
+        "X-Requested-With": "XMLHttpRequest"
+      },
+      payload
     );
 
-    const records = Array.isArray(payload.data) ? payload.data : [];
+    const records = Array.isArray(response.data) ? response.data : [];
 
     return records
       .filter(
@@ -245,18 +259,20 @@ export class NseMarketDataProvider implements MarketDataProvider {
           numberValue(item.close) !== null &&
           numberValue(item.time) !== null
       )
-      .map((item) => ({
-        timestamp: new Date(
-          Number(item.time) < 10_000_000_000
-            ? Number(item.time) * 1000
-            : Number(item.time)
-        ).toISOString(),
-        open: Number(item.open),
-        high: Number(item.high),
-        low: Number(item.low),
-        close: Number(item.close),
-        volume: numberValue(item.volume) ?? undefined
-      }))
+      .map((item) => {
+        const rawTime = Number(item.time);
+        const timestamp =
+          rawTime < 10_000_000_000 ? rawTime * 1000 : rawTime;
+
+        return {
+          timestamp: new Date(timestamp).toISOString(),
+          open: Number(item.open),
+          high: Number(item.high),
+          low: Number(item.low),
+          close: Number(item.close),
+          volume: numberValue(item.volume) ?? undefined
+        };
+      })
       .sort(
         (a, b) =>
           new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
