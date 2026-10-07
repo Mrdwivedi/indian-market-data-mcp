@@ -1,6 +1,8 @@
 import type { Candle, IntradayInterval, MarketDataProvider, Quote } from "../types";
 
 const NSE_BASE_URL = "https://www.nseindia.com";
+const CHARTING_BASE_URL = "https://charting.nseindia.com";
+
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36";
@@ -25,42 +27,49 @@ function numberValue(value: unknown): number | null {
 
 function getCookieHeader(setCookie: string | null): string | undefined {
   if (!setCookie) return undefined;
+
   const cookies = setCookie
     .split(/,(?=[^;]+?=)/)
     .map((cookie) => cookie.split(";")[0]?.trim())
     .filter(Boolean);
+
   return cookies.length ? cookies.join("; ") : undefined;
 }
 
-async function fetchNseJson<T>(path: string): Promise<T> {
-  const cached = cache.get(path);
+async function fetchJson<T>(
+  baseUrl: string,
+  path: string,
+  extraHeaders: HeadersInit = {}
+): Promise<T> {
+  const cacheKey = baseUrl + path;
+
+  const cached = cache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value as T;
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 10_000);
+  const timeout = setTimeout(() => controller.abort(), 12_000);
 
   try {
     const commonHeaders: HeadersInit = {
       Accept: "application/json, text/plain, */*",
       "Accept-Language": "en-US,en;q=0.9",
-      Referer: NSE_BASE_URL + "/",
       "User-Agent": USER_AGENT,
-      "X-Requested-With": "XMLHttpRequest",
+      "Cache-Control": "no-cache",
       Pragma: "no-cache",
-      "Cache-Control": "no-cache"
+      ...extraHeaders
     };
 
-    const landing = await fetch(NSE_BASE_URL + "/", {
+    const home = await fetch(baseUrl + "/", {
       headers: commonHeaders,
       cache: "no-store",
       signal: controller.signal
     });
 
-    const cookie = getCookieHeader(landing.headers.get("set-cookie"));
+    const cookie = getCookieHeader(home.headers.get("set-cookie"));
 
-    const response = await fetch(NSE_BASE_URL + path, {
+    const response = await fetch(baseUrl + path, {
       headers: {
         ...commonHeaders,
         ...(cookie ? { Cookie: cookie } : {})
@@ -70,15 +79,23 @@ async function fetchNseJson<T>(path: string): Promise<T> {
     });
 
     if (!response.ok) {
-      throw new Error(`NSE returned HTTP ${response.status} for ${path}`);
+      throw new Error(`${baseUrl} returned HTTP ${response.status} for ${path}`);
     }
 
     const value = (await response.json()) as T;
-    cache.set(path, { expiresAt: Date.now() + CACHE_TTL_MS, value });
+    cache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, value });
+
     return value;
   } finally {
     clearTimeout(timeout);
   }
+}
+
+async function fetchNseJson<T>(path: string): Promise<T> {
+  return fetchJson<T>(NSE_BASE_URL, path, {
+    Referer: NSE_BASE_URL + "/",
+    "X-Requested-With": "XMLHttpRequest"
+  });
 }
 
 type AllIndicesResponse = {
@@ -90,7 +107,10 @@ function findNifty50(payload: AllIndicesResponse): Record<string, unknown> {
   const match = records.find((item) => {
     const symbol = String(
       item.indexSymbol ?? item.index ?? item.indexName ?? ""
-    ).trim().toUpperCase();
+    )
+      .trim()
+      .toUpperCase();
+
     return symbol === "NIFTY 50" || symbol === "NIFTY50";
   });
 
@@ -101,7 +121,58 @@ function findNifty50(payload: AllIndicesResponse): Record<string, unknown> {
   return match;
 }
 
+type ChartSymbolInfo = {
+  symbol: string;
+  scripcode: string | number;
+  description?: string;
+  type?: string;
+};
+
+type ChartSymbolSearchResponse = {
+  status?: boolean;
+  data?: ChartSymbolInfo[];
+};
+
+type ChartOHLCItem = {
+  volume: number;
+  high: number;
+  low: number;
+  time: number;
+  close: number;
+  open: number;
+};
+
+type ChartOHLCResponse = {
+  status?: boolean;
+  data?: ChartOHLCItem[];
+};
+
+async function getNiftyChartSymbol(): Promise<ChartSymbolInfo> {
+  const payload = await fetchJson<ChartSymbolSearchResponse>(
+    CHARTING_BASE_URL,
+    "/v1/exchanges/symbolsDynamic?symbol=NIFTY%2050&segment=IDX",
+    {
+      Origin: CHARTING_BASE_URL,
+      Referer: CHARTING_BASE_URL + "/"
+    }
+  );
+
+  const records = Array.isArray(payload.data) ? payload.data : [];
+  const exact = records.find(
+    (item) => item.symbol?.trim().toUpperCase() === "NIFTY 50"
+  );
+
+  const result = exact ?? records[0];
+
+  if (!result?.scripcode) {
+    throw new Error("NSE charting API did not return a NIFTY 50 chart token");
+  }
+
+  return result;
+}
+
 export class NseMarketDataProvider implements MarketDataProvider {
+
   async getQuote(symbol: string): Promise<Quote> {
     if (symbol.toUpperCase() !== "NIFTY 50") {
       throw new Error("This provider currently supports NIFTY 50 only");
@@ -136,108 +207,60 @@ export class NseMarketDataProvider implements MarketDataProvider {
       throw new Error("This provider currently supports NIFTY 50 only");
     }
 
-    const legacyPayload = await fetchNseJson<{
-      grapthData?: unknown[];
-      graphData?: unknown[];
-      data?: unknown[];
-    }>(
-      "/api/chart-databyindex?index=NIFTY%2050&indices=true"
-    );
+    const symbolInfo = await getNiftyChartSymbol();
 
-    let raw =
-      (Array.isArray(legacyPayload.grapthData) && legacyPayload.grapthData) ||
-      (Array.isArray(legacyPayload.graphData) && legacyPayload.graphData) ||
-      (Array.isArray(legacyPayload.data) && legacyPayload.data) ||
-      [];
+    const now = new Date();
+    const from = Math.floor((now.getTime() - 24 * 60 * 60 * 1000) / 1000);
+    const to = Math.floor(now.getTime() / 1000);
 
-    // NSE has also exposed chart data through the newer NextApi route.
-    // Fall back to it when the older chart-databyindex route returns no points.
-    if (!raw.length) {
-      const nextPayload = await fetchNseJson<{
-        grapthData?: unknown[];
-        graphData?: unknown[];
-        data?: unknown[];
-      }>(
-        "/api/NextApi/apiClient/GetQuoteApi?functionName=getSymbolChartData&symbol=NIFTY%2050&days=1D"
-      );
+    const timeInterval = interval === "1m" ? 1 : 5;
 
-      raw =
-        (Array.isArray(nextPayload.grapthData) && nextPayload.grapthData) ||
-        (Array.isArray(nextPayload.graphData) && nextPayload.graphData) ||
-        (Array.isArray(nextPayload.data) && nextPayload.data) ||
-        [];
-    }
-
-    const points = raw
-      .map((item) => {
-        if (!Array.isArray(item) || item.length < 2) return null;
-
-        const timestamp = numberValue(item[0]);
-        const price = numberValue(item[1]);
-
-        if (timestamp === null || price === null) return null;
-
-        // NSE chart timestamps are normally milliseconds. Be defensive
-        // in case an upstream response ever sends seconds.
-        const normalizedTimestamp =
-          timestamp < 10_000_000_000 ? timestamp * 1000 : timestamp;
-
-        return {
-          timestamp: normalizedTimestamp,
-          price
-        };
-      })
-      .filter(
-        (item): item is { timestamp: number; price: number } =>
-          item !== null
-      )
-      .sort((a, b) => a.timestamp - b.timestamp);
-
-    if (!points.length) return [];
-
-    const dateFormatter = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "Asia/Kolkata",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit"
+    const query = new URLSearchParams({
+      token: String(symbolInfo.scripcode),
+      fromDate: String(from),
+      toDate: String(to),
+      symbol: symbolInfo.symbol,
+      symbolType: symbolInfo.type ?? "Index",
+      chartType: "I",
+      timeInterval: String(timeInterval)
     });
 
-    // Keep the latest trading day represented by the chart response.
-    const latestDate = dateFormatter.format(
-      new Date(points[points.length - 1].timestamp)
-    );
-
-    const sessionPoints = points.filter(
-      (point) => dateFormatter.format(new Date(point.timestamp)) === latestDate
-    );
-
-    const bucketMs = interval === "1m" ? 60_000 : 300_000;
-    const buckets = new Map<number, Candle>();
-
-    for (const point of sessionPoints) {
-      const bucket = Math.floor(point.timestamp / bucketMs) * bucketMs;
-      const existing = buckets.get(bucket);
-
-      if (!existing) {
-        buckets.set(bucket, {
-          timestamp: new Date(bucket).toISOString(),
-          open: point.price,
-          high: point.price,
-          low: point.price,
-          close: point.price
-        });
-        continue;
+    const payload = await fetchJson<ChartOHLCResponse>(
+      CHARTING_BASE_URL,
+      "/v1/charts/symbolHistoricalData?" + query.toString(),
+      {
+        Origin: CHARTING_BASE_URL,
+        Referer: CHARTING_BASE_URL + "/"
       }
-
-      existing.high = Math.max(existing.high, point.price);
-      existing.low = Math.min(existing.low, point.price);
-      existing.close = point.price;
-    }
-
-    return [...buckets.values()].sort(
-      (a, b) =>
-        new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
     );
+
+    const records = Array.isArray(payload.data) ? payload.data : [];
+
+    return records
+      .filter(
+        (item) =>
+          numberValue(item.open) !== null &&
+          numberValue(item.high) !== null &&
+          numberValue(item.low) !== null &&
+          numberValue(item.close) !== null &&
+          numberValue(item.time) !== null
+      )
+      .map((item) => ({
+        timestamp: new Date(
+          Number(item.time) < 10_000_000_000
+            ? Number(item.time) * 1000
+            : Number(item.time)
+        ).toISOString(),
+        open: Number(item.open),
+        high: Number(item.high),
+        low: Number(item.low),
+        close: Number(item.close),
+        volume: numberValue(item.volume) ?? undefined
+      }))
+      .sort(
+        (a, b) =>
+          new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+      );
   }
 
   async getMarketStatus() {
